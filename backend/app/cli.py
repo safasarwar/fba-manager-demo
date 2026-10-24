@@ -1,0 +1,220 @@
+"""Command line entry point (from backend/):  python -m app.cli <command>
+
+  status                 show mode, config summary and recent job runs
+  list-jobs              list registered jobs and their intervals
+  seed-demo              populate the MOCK database (refuses in live mode)
+  run-job NAME [--key K] run one job now (exit code 1 if it failed)
+  run-due                run every job whose interval has elapsed (for cron / Task Scheduler)
+  scheduler              run the interval scheduler in the foreground
+
+User management (passwords are prompted for, never passed as arguments):
+  create-user NAME --role viewer|operator|admin [--password-stdin]
+  set-password NAME [--password-stdin]      also signs the user out everywhere
+  set-role NAME ROLE                        also signs the user out everywhere
+  deactivate NAME / activate NAME
+  unlock NAME                               clear a login lockout
+  list-users
+
+Database (SQLite):
+  db-info                show path, integrity, data mode, schema version and row counts
+  backup-db [--dest DIR] write a verified backup (default BACKUP_DIR, keeps BACKUP_KEEP)
+  restore-db FILE --yes  OFFLINE ONLY (stop the app first): restore a verified backup; the
+                         current database is backed up first
+
+SP-API (read-only; never run without the account owner's approval):
+  sp-api-check [--operation listings|inventory] [--confirm]
+                         without --confirm only prints the plan and sends nothing (exit 9)
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import sys
+
+from sqlalchemy import select
+
+from app.auth.passwords import PasswordPolicyError
+from app.auth.service import ROLES, UserAdminError
+from app.config import get_settings
+from app.container import build_container
+from app.jobs.scheduler import run_due, run_forever
+from app.logging_setup import configure_logging
+from app.models import JobRun
+
+
+def _print(obj) -> None:
+    print(json.dumps(obj, indent=2, default=str))
+
+
+def _result(r) -> dict:
+    return {"run_id": r.id, "job": r.job_name, "status": r.status, "attempts": r.attempts,
+            "error": f"{r.error_type}: {r.error_message}" if r.error_type else r.error_message,
+            "result": r.result}
+
+
+def _read_password(from_stdin: bool) -> str:
+    if from_stdin:
+        return sys.stdin.readline().rstrip("\r\n")
+    first = getpass.getpass("New password: ")
+    if first != getpass.getpass("Repeat password: "):
+        raise UserAdminError("Passwords do not match")
+    return first
+
+
+def _db_command(settings, args) -> int:
+    from pathlib import Path
+
+    from app.backup import BackupError, backup_database, inspect, restore_database, sqlite_path
+
+    db = sqlite_path(settings.resolved_database_url)
+    if db is None:
+        print("Only SQLite databases are supported by these commands.", file=sys.stderr)
+        return 2
+    try:
+        if args.cmd == "db-info":
+            if not db.exists():
+                print(f"No database yet at {db}", file=sys.stderr)
+                return 1
+            _print({"path": str(db), **inspect(db)})
+        elif args.cmd == "backup-db":
+            dest = Path(args.dest) if args.dest else settings.resolved_backup_dir
+            path = backup_database(db, dest, label="manual",
+                                   keep=None if args.dest else settings.backup_keep)
+            _print({"backup": str(path), **inspect(path)})
+        else:
+            if not args.yes:
+                print("restore-db replaces the database. Stop the app first, then re-run with "
+                      "--yes.", file=sys.stderr)
+                return 2
+            safety = restore_database(Path(args.file), db, settings.data_source,
+                                      settings.resolved_backup_dir)
+            _print({"restored_from": args.file, "previous_database_saved_to": str(safety),
+                    **inspect(db)})
+    except BackupError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+USER_COMMANDS = {"create-user", "set-password", "set-role", "deactivate", "activate", "unlock",
+                 "list-users"}
+
+
+def _user_command(c, args) -> int:
+    actor = f"cli:{getpass.getuser()}"
+    auth = c.auth
+    if args.cmd == "list-users":
+        _print(auth.list_users())
+    elif args.cmd == "create-user":
+        auth.create_user(args.name, _read_password(args.password_stdin), args.role, actor=actor)
+        print(f"Created user '{auth.normalise(args.name)}' with role {args.role}.")
+    elif args.cmd == "set-password":
+        auth.set_password(args.name, _read_password(args.password_stdin), actor=actor)
+        print("Password changed; existing sessions signed out.")
+    elif args.cmd == "set-role":
+        auth.set_role(args.name, args.role, actor=actor)
+        print(f"Role set to {args.role}; existing sessions signed out.")
+    elif args.cmd in ("deactivate", "activate"):
+        auth.set_active(args.name, args.cmd == "activate", actor=actor)
+        print(f"User {args.cmd}d.")
+    elif args.cmd == "unlock":
+        auth.unlock(args.name, actor=actor)
+        print("Login lockout cleared for that username.")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m app.cli")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status")
+    sub.add_parser("list-jobs")
+    sub.add_parser("seed-demo")
+    rj = sub.add_parser("run-job")
+    rj.add_argument("name")
+    rj.add_argument("--key", help="idempotency key; a run that already succeeded is skipped")
+    sub.add_parser("run-due")
+    sc = sub.add_parser("scheduler")
+    sc.add_argument("--tick", type=int, default=60)
+    cu = sub.add_parser("create-user")
+    cu.add_argument("name")
+    cu.add_argument("--role", required=True, choices=ROLES)
+    cu.add_argument("--password-stdin", action="store_true")
+    sp = sub.add_parser("set-password")
+    sp.add_argument("name")
+    sp.add_argument("--password-stdin", action="store_true")
+    sr = sub.add_parser("set-role")
+    sr.add_argument("name")
+    sr.add_argument("role", choices=ROLES)
+    for name in ("deactivate", "activate", "unlock"):
+        sub.add_parser(name).add_argument("name")
+    sub.add_parser("list-users")
+    sub.add_parser("db-info")
+    bk = sub.add_parser("backup-db")
+    bk.add_argument("--dest", help="folder for the backup (default: BACKUP_DIR)")
+    rs = sub.add_parser("restore-db")
+    rs.add_argument("file")
+    rs.add_argument("--yes", action="store_true", help="confirm the app is stopped")
+    ck = sub.add_parser("sp-api-check")
+    ck.add_argument("--operation", choices=["listings", "inventory"], default="listings")
+    ck.add_argument("--confirm", action="store_true",
+                    help="actually contact Amazon (1 token exchange + 1 read request)")
+    args = parser.parse_args(argv)
+
+    settings = get_settings()
+    configure_logging(settings)
+    if args.cmd in ("db-info", "backup-db", "restore-db"):  # never opens the app/migrations
+        return _db_command(settings, args)
+    if args.cmd == "sp-api-check":  # no database, jobs or mock data involved
+        from app.sp_api_check import run_check
+        return run_check(settings, check=args.operation, confirm=args.confirm)
+    c = build_container(settings)
+    banner = f"[{settings.app_mode.value.upper()} MODE]"
+    print(banner, file=sys.stderr)
+
+    if args.cmd in USER_COMMANDS:
+        try:
+            return _user_command(c, args)
+        except (UserAdminError, PasswordPolicyError) as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return 2
+
+    if args.cmd == "status":
+        with c.session_factory() as s:
+            runs = s.scalars(select(JobRun).order_by(JobRun.started_at.desc()).limit(10)).all()
+        _print({"config": settings.public_summary(), "database": settings.resolved_database_url,
+                "recent_runs": [{"id": r.id, "job": r.job_name, "status": r.status,
+                                 "started_at": r.started_at, "error": r.error_message}
+                                for r in runs]})
+        return 0
+    if args.cmd == "list-jobs":
+        _print([{"name": j.name, "interval_minutes": j.interval_minutes,
+                 "description": j.description} for j in c.runner.registry.values()])
+        return 0
+    if args.cmd == "seed-demo":
+        if not settings.is_mock:
+            print("Refusing to seed: APP_MODE is not 'mock'.", file=sys.stderr)
+            return 2
+        results = c.seed_mock_data()
+        _print([_result(r) for r in results])
+        return 0 if all(r.ok for r in results) else 1
+    if args.cmd == "run-job":
+        if args.name not in c.runner.registry:
+            print(f"Unknown job '{args.name}'. Known: {', '.join(c.runner.registry)}",
+                  file=sys.stderr)
+            return 2
+        r = c.runner.run(args.name, trigger="cli", idempotency_key=args.key)
+        _print(_result(r))
+        return 0 if r.ok else 1
+    if args.cmd == "run-due":
+        results = run_due(c.runner)
+        _print([_result(r) for r in results])
+        return 0 if all(r.ok or r.status in ("skipped_locked", "partial") for r in results) else 1
+    if args.cmd == "scheduler":
+        run_forever(c.runner, args.tick)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
